@@ -3,6 +3,7 @@ package finalforeach.cosmicreach.util.assets;
 import java.util.HashMap;
 import java.util.Objects;
 
+import com.badlogic.gdx.files.FileHandle;
 import com.badlogic.gdx.graphics.Texture;
 
 import finalforeach.cosmicreach.util.GameProperties;
@@ -78,6 +79,56 @@ public class GameTexture
 		return load(Identifier.of(fileName));
 	}
 	
+	public static boolean isLoaded(Identifier id)
+	{
+		return MAP.containsKey(id);
+	}
+
+	/** Reloads a texture from active assets or removes it if it only existed remotely. */
+	public static void reloadOrRemoveRemoteTexture(Identifier id)
+	{
+		if (!GameProperties.isClient)
+		{
+			return;
+		}
+		Threads.runOnMainThread(() -> {
+			String targetPath = id.toPath();
+			var it = TEXTURE_CACHE.allAssetsOfType.entrySet().iterator();
+			while (it.hasNext())
+			{
+				var entry = it.next();
+				if (entry.getKey() instanceof GameAssetLoader.InMemoryFileHandle mem
+						&& targetPath.equals(mem.path()))
+				{
+					if (entry.getValue() != null)
+					{
+						entry.getValue().dispose();
+					}
+					it.remove();
+				}
+			}
+
+			GameTexture existing = MAP.get(id);
+			if (existing == null)
+			{
+				return;
+			}
+
+			FileHandle asset = GameAssetLoader.loadAsset(id, false);
+			if (asset != null && asset.exists())
+			{
+				existing.texture = GameAssetLoader.getAssetOfType(TEXTURE_CACHE, id);
+				if (existing.texture == null && !FALLBACK_ID.equals(id))
+				{
+					existing.texture = GameAssetLoader.getAssetOfType(TEXTURE_CACHE, FALLBACK_ID);
+				}
+			} else
+			{
+				MAP.remove(id);
+			}
+		});
+	}
+
 	public Identifier getID() {
 		return id;
 	}

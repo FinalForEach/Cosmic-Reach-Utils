@@ -2,8 +2,10 @@ package finalforeach.cosmicreach.util.lang;
 
 import java.text.DecimalFormat;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 
 import com.badlogic.gdx.files.FileHandle;
 import com.badlogic.gdx.utils.Array;
@@ -25,6 +27,8 @@ public class Lang implements Json.Serializable
 	private String langTag;
 	private String name;
 	private Map<String, String> mappedStrings = new HashMap<>();
+	private final Map<String, String> remoteBackupStrings = new HashMap<>();
+	private final Set<String> remoteAddedKeys = new HashSet<>();
 	private Array<Lang> fallBackLanguages;
 	private String[] fallbackTags;
 	private DecimalFormat percentFormatter;
@@ -185,6 +189,54 @@ public class Lang implements Json.Serializable
 		}
 
 		return lang;
+	}
+
+	/** Merges synced remote lang entries and records overrides for rollback on disconnect. */
+	public static void loadRemoteLangJson(String langTag, JsonValue jsonValue)
+	{
+		Lang targetLang = getLangByTag(langTag);
+		if (targetLang == null || jsonValue == null)
+		{
+			return;
+		}
+		for (JsonValue child = jsonValue.child; child != null; child = child.next)
+		{
+			if (!child.isString() || "metadata".equals(child.name) || "$schema".equals(child.name))
+			{
+				continue;
+			}
+			String key = child.name;
+			String val = child.asString();
+			if (!targetLang.remoteAddedKeys.contains(key) && !targetLang.remoteBackupStrings.containsKey(key))
+			{
+				if (targetLang.mappedStrings.containsKey(key))
+				{
+					targetLang.remoteBackupStrings.put(key, targetLang.mappedStrings.get(key));
+				} else
+				{
+					targetLang.remoteAddedKeys.add(key);
+				}
+			}
+			targetLang.mappedStrings.put(key, val);
+		}
+	}
+
+	/** Reverts all lang additions and overrides applied during a remote server session. */
+	public static void clearRemoteLangStrings()
+	{
+		for (Lang lang : languages)
+		{
+			for (String key : lang.remoteAddedKeys)
+			{
+				lang.mappedStrings.remove(key);
+			}
+			for (var entry : lang.remoteBackupStrings.entrySet())
+			{
+				lang.mappedStrings.put(entry.getKey(), entry.getValue());
+			}
+			lang.remoteAddedKeys.clear();
+			lang.remoteBackupStrings.clear();
+		}
 	}
 
 	private void calculateFallbacks(ObjectSet<Lang> calculatingSet)

@@ -1,9 +1,15 @@
 package finalforeach.cosmicreach.util.assets;
 
+import java.io.ByteArrayInputStream;
+import java.io.InputStream;
+import java.nio.charset.Charset;
+import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Set;
 import java.util.WeakHashMap;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.BiConsumer;
 import java.util.regex.Pattern;
 
@@ -20,7 +26,104 @@ import finalforeach.cosmicreach.util.logging.Logger;
 
 public class GameAssetLoader
 {
-	private static WeakHashMap<Identifier, FileHandle> locationCache = new WeakHashMap<Identifier, FileHandle>();
+	public static class InMemoryFileHandle extends FileHandle
+	{
+		private final String virtualPath;
+		private final byte[] data;
+
+		public InMemoryFileHandle(String virtualPath, byte[] data)
+		{
+			super(virtualPath);
+			this.virtualPath = virtualPath.replace("\\", "/");
+			this.data = data;
+		}
+
+		@Override
+		public InputStream read()
+		{
+			return new ByteArrayInputStream(data);
+		}
+
+		@Override
+		public byte[] readBytes()
+		{
+			return data;
+		}
+
+		@Override
+		public String readString()
+		{
+			return new String(data, StandardCharsets.UTF_8);
+		}
+
+		@Override
+		public String readString(String charset)
+		{
+			return new String(data, Charset.forName(charset));
+		}
+
+		@Override
+		public boolean exists()
+		{
+			return true;
+		}
+
+		@Override
+		public boolean isDirectory()
+		{
+			return false;
+		}
+
+		@Override
+		public long length()
+		{
+			return data.length;
+		}
+
+		@Override
+		public String path()
+		{
+			return virtualPath;
+		}
+
+		@Override
+		public String name()
+		{
+			int idx = virtualPath.lastIndexOf('/');
+			return idx >= 0 ? virtualPath.substring(idx + 1) : virtualPath;
+		}
+
+		@Override
+		public String extension()
+		{
+			String n = name();
+			int dot = n.lastIndexOf('.');
+			return dot == -1 ? "" : n.substring(dot + 1);
+		}
+
+		@Override
+		public String nameWithoutExtension()
+		{
+			String n = name();
+			int dot = n.lastIndexOf('.');
+			return dot == -1 ? n : n.substring(0, dot);
+		}
+
+		@Override
+		public boolean equals(Object obj)
+		{
+			return this == obj;
+		}
+
+		@Override
+		public int hashCode()
+		{
+			return System.identityHashCode(this);
+		}
+	}
+
+	private static final WeakHashMap<Identifier, FileHandle> locationCache = new WeakHashMap<Identifier, FileHandle>();
+	private static final ConcurrentHashMap<Identifier, FileHandle> REMOTE_ASSETS = new ConcurrentHashMap<>();
 	private static final JsonReader JSON_READER = new JsonReader();
 
 	static
@@ -62,15 +165,9 @@ public class GameAssetLoader
 
 	public static FileHandle loadAsset(String fileName, boolean warnIfNull)
 	{
-		FileHandle asset = ALL_ASSETS.get(fileName);
-		if (asset != null)
-		{
-			return asset;
-		}
-
 		synchronized (ALL_ASSETS)
 		{
-			asset = ALL_ASSETS.get(fileName);
+			FileHandle asset = ALL_ASSETS.get(fileName);
 			if (asset != null)
 			{
 				return asset;
@@ -78,14 +175,55 @@ public class GameAssetLoader
 			Identifier location = Identifier.of(fileName);
 			asset = loadAsset(location, warnIfNull);
 			ALL_ASSETS.put(fileName, asset);
+			return asset;
 		}
-
-		return asset;
 	}
 
 	public static void clearAssetCache()
 	{
-		locationCache.clear();
+		synchronized (locationCache)
+		{
+			locationCache.clear();
+		}
+		synchronized (ALL_ASSETS)
+		{
+			ALL_ASSETS.clear();
+		}
+	}
+
+	/** Registers a remote asset only if it differs from the local file, avoiding unnecessary reloads. */
+	public static boolean registerRemoteAssetIfDifferent(Identifier location, byte[] bytes)
+	{
+		FileHandle local = loadLocalAsset(location, false);
+		if (local != null && local.exists())
+		{
+			byte[] localBytes = local.readBytes();
+			if (Arrays.equals(localBytes, bytes))
+			{
+				return false;
+			}
+		}
+		REMOTE_ASSETS.put(location, new InMemoryFileHandle(location.toPath(), bytes));
+		synchronized (locationCache)
+		{
+			locationCache.remove(location);
+		}
+		synchronized (ALL_ASSETS)
+		{
+			ALL_ASSETS.clear();
+		}
+		return true;
+	}
+
+	public static boolean hasRemoteAssets()
+	{
+		return !REMOTE_ASSETS.isEmpty();
+	}
+
+	public static void clearRemoteAssets()
+	{
+		REMOTE_ASSETS.clear();
+		clearAssetCache();
 	}
 
 	public static FileHandle loadAsset(Identifier location)
@@ -95,19 +233,40 @@ public class GameAssetLoader
 
 	public static FileHandle loadAsset(Identifier location, boolean warnIfNull)
 	{
-		var cached = locationCache.get(location);
-		if (cached != null)
+		FileHandle remote = REMOTE_ASSETS.get(location);
+		if (remote != null)
 		{
-			return cached;
+			return remote;
 		}
 
+		synchronized (locationCache)
+		{
+			var cached = locationCache.get(location);
+			if (cached != null)
+			{
+				return cached;
+			}
+		}
+
+		FileHandle local = loadLocalAsset(location, warnIfNull);
+		if (local != null)
+		{
+			synchronized (locationCache)
+			{
+				locationCache.put(location, local);
+			}
+		}
+		return local;
+	}
+
+	public static FileHandle loadLocalAsset(Identifier location, boolean warnIfNull)
+	{
 		FileHandle modLocationFile = Gdx.files
 				.absolute(SaveLocation.getSaveFolderLocation() + "/mods/" + location.toPath());
 		if (modLocationFile.exists())
 		{
 			Logger.info("Loading " + AnsiColours.CYAN + "\"" + location.getName() + "\"" + AnsiColours.RESET
 					+ " from Mods Folder");
-			locationCache.put(location, modLocationFile);
 			return modLocationFile;
 		}
 
@@ -118,7 +277,6 @@ public class GameAssetLoader
 			Logger.info("Loading " + AnsiColours.PURPLE + "\"" + location.getName() + "\"" + AnsiColours.RESET
 					+ " from Java Mod " + AnsiColours.GREEN + "\"" + location.getNamespace() + "\""
 					+ AnsiColours.WHITE);
-			locationCache.put(location, classpathLocationFile);
 			return classpathLocationFile;
 		}
 
@@ -127,7 +285,6 @@ public class GameAssetLoader
 		{
 			Logger.info("Loading " + AnsiColours.YELLOW + "\"" + location.getName() + "\"" + AnsiColours.RESET
 					+ " from the base game");
-			locationCache.put(location, vanillaLocationFile);
 			return vanillaLocationFile;
 		}
 
@@ -136,6 +293,59 @@ public class GameAssetLoader
 			Logger.warn("Cannot find the resource " + location + " (Expected path: " + location.toPath() + ")");
 		}
 		return null;
+	}
+
+	/** Iterates over all files matching any extension in {@code extensions} under the local mods folder. */
+	public static void forEachModAsset(String[] extensions, BiConsumer<Identifier, FileHandle> assetConsumer)
+	{
+		FileHandle modsRoot = Gdx.files.absolute(SaveLocation.getSaveFolderLocation() + "/mods/");
+		if (modsRoot == null || !modsRoot.exists() || !modsRoot.isDirectory())
+		{
+			return;
+		}
+		for (FileHandle modFolder : modsRoot.list())
+		{
+			if (!modFolder.isDirectory() || modFolder.name().contains(":"))
+			{
+				continue;
+			}
+			String namespace = modFolder.name();
+			String modRootPath = modFolder.path().replace("\\", "/");
+			if (!modRootPath.endsWith("/"))
+			{
+				modRootPath += "/";
+			}
+			Array<FileHandle> stack = new Array<>(modFolder.list());
+			while (!stack.isEmpty())
+			{
+				FileHandle asset = stack.pop();
+				if (asset.isDirectory())
+				{
+					stack.addAll(asset.list());
+					continue;
+				}
+				String assetPath = asset.path().replace("\\", "/");
+				if (!assetPath.startsWith(modRootPath))
+				{
+					continue;
+				}
+				String relative = assetPath.substring(modRootPath.length());
+				String lower = relative.toLowerCase();
+				boolean matches = false;
+				for (String ext : extensions)
+				{
+					if (lower.endsWith(ext))
+					{
+						matches = true;
+						break;
+					}
+				}
+				if (matches)
+				{
+					assetConsumer.accept(Identifier.of(namespace, relative), asset);
+				}
+			}
+		}
 	}
 
 	public static void forEachAsset(String prefix, String extension, BiConsumer<String, FileHandle> assetConsumer)
