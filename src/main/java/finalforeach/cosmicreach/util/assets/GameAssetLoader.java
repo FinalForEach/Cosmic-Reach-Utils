@@ -1,17 +1,25 @@
 package finalforeach.cosmicreach.util.assets;
 
 import java.io.ByteArrayInputStream;
+import java.io.File;
 import java.io.InputStream;
+import java.net.JarURLConnection;
+import java.net.URL;
 import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Enumeration;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Set;
 import java.util.WeakHashMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.BiConsumer;
-import java.util.regex.Pattern;
+import java.util.function.Consumer;
+import java.util.jar.JarEntry;
+import java.util.jar.JarFile;
 
 import com.badlogic.gdx.Gdx;
 import com.badlogic.gdx.files.FileHandle;
@@ -21,7 +29,6 @@ import com.badlogic.gdx.utils.JsonValue;
 
 import finalforeach.cosmicreach.util.Identifier;
 import finalforeach.cosmicreach.util.SaveLocation;
-import finalforeach.cosmicreach.util.logging.AnsiColours;
 import finalforeach.cosmicreach.util.logging.Logger;
 
 public class GameAssetLoader
@@ -174,7 +181,10 @@ public class GameAssetLoader
 			}
 			Identifier location = Identifier.of(fileName);
 			asset = loadAsset(location, warnIfNull);
-			ALL_ASSETS.put(fileName, asset);
+			if (asset != null)
+			{
+				ALL_ASSETS.put(fileName, asset);
+			}
 			return asset;
 		}
 	}
@@ -188,6 +198,16 @@ public class GameAssetLoader
 		synchronized (ALL_ASSETS)
 		{
 			ALL_ASSETS.clear();
+		}
+		synchronized (MOD_INDEX_LOCK)
+		{
+			cachedModIdentifiers = null;
+			cachedModPathSet = null;
+		}
+		synchronized (CLASSPATH_INDEX_LOCK)
+		{
+			cachedClasspathAssetPaths = null;
+			classpathIndexAvailable = false;
 		}
 	}
 
@@ -259,38 +279,214 @@ public class GameAssetLoader
 		return local;
 	}
 
+	private static final Object MOD_INDEX_LOCK = new Object();
+	private static volatile List<Identifier> cachedModIdentifiers;
+	private static volatile Set<String> cachedModPathSet;
+
+	private static void ensureModIndex()
+	{
+		if (cachedModIdentifiers != null && cachedModPathSet != null)
+		{
+			return;
+		}
+		synchronized (MOD_INDEX_LOCK)
+		{
+			if (cachedModIdentifiers != null && cachedModPathSet != null)
+			{
+				return;
+			}
+			List<Identifier> ids = new ArrayList<>();
+			Set<String> pathSet = new HashSet<>();
+			FileHandle modsRoot = Gdx.files.absolute(SaveLocation.getSaveFolderLocation() + "/mods/");
+			if (modsRoot != null && modsRoot.exists() && modsRoot.isDirectory())
+			{
+				for (FileHandle modFolder : modsRoot.list())
+				{
+					if (!modFolder.isDirectory() || modFolder.name().contains(":"))
+					{
+						continue;
+					}
+					String namespace = modFolder.name();
+					String modRootPath = modFolder.path().replace("\\", "/");
+					if (!modRootPath.endsWith("/"))
+					{
+						modRootPath += "/";
+					}
+					Array<FileHandle> stack = new Array<>(modFolder.list());
+					while (!stack.isEmpty())
+					{
+						FileHandle asset = stack.pop();
+						if (asset.isDirectory())
+						{
+							stack.addAll(asset.list());
+							continue;
+						}
+						String assetPath = asset.path().replace("\\", "/");
+						if (!assetPath.startsWith(modRootPath))
+						{
+							continue;
+						}
+						String relative = assetPath.substring(modRootPath.length());
+						Identifier id = Identifier.of(namespace, relative);
+						ids.add(id);
+						pathSet.add(id.toPath());
+					}
+				}
+			}
+			cachedModIdentifiers = ids;
+			cachedModPathSet = pathSet;
+		}
+	}
+
+	private static final Object CLASSPATH_INDEX_LOCK = new Object();
+	private static volatile Set<String> cachedClasspathAssetPaths;
+	private static volatile boolean classpathIndexAvailable;
+
+	private static void ensureClasspathIndex()
+	{
+		if (cachedClasspathAssetPaths != null)
+		{
+			return;
+		}
+		synchronized (CLASSPATH_INDEX_LOCK)
+		{
+			if (cachedClasspathAssetPaths != null)
+			{
+				return;
+			}
+			Set<String> pathSet = new HashSet<>();
+			boolean available = false;
+			try
+			{
+				ClassLoader cl = GameAssetLoader.class.getClassLoader();
+				if (cl != null)
+				{
+					Enumeration<URL> urls = cl.getResources("assets");
+					while (urls.hasMoreElements())
+					{
+						collectClasspathAssetsFromUrl(urls.nextElement(), pathSet);
+					}
+					available = true;
+				}
+			} catch (Throwable t)
+			{
+				available = false;
+			}
+			classpathIndexAvailable = available;
+			cachedClasspathAssetPaths = pathSet;
+		}
+	}
+
+	private static void collectClasspathAssetsFromUrl(URL url, Set<String> out) throws Exception
+	{
+		String protocol = url.getProtocol();
+		if ("file".equals(protocol))
+		{
+			collectFilesRelative(new File(url.toURI()), "", out);
+		} else if ("jar".equals(protocol))
+		{
+			collectJarAssets(url, out);
+		}
+	}
+
+	private static void collectJarAssets(URL url, Set<String> out) throws Exception
+	{
+		JarURLConnection conn = (JarURLConnection) url.openConnection();
+		conn.setUseCaches(false);
+		try (JarFile jar = conn.getJarFile())
+		{
+			Enumeration<JarEntry> entries = jar.entries();
+			while (entries.hasMoreElements())
+			{
+				JarEntry entry = entries.nextElement();
+				String name = entry.getName();
+				if (!entry.isDirectory() && name.startsWith("assets/"))
+				{
+					out.add(name.substring("assets/".length()));
+				}
+			}
+		}
+	}
+
+	private static void collectFilesRelative(File dir, String prefix, Set<String> out)
+	{
+		File[] children = dir.listFiles();
+		if (children == null)
+		{
+			return;
+		}
+		for (File child : children)
+		{
+			String rel = prefix.isEmpty() ? child.getName() : prefix + "/" + child.getName();
+			if (child.isDirectory())
+			{
+				collectFilesRelative(child, rel, out);
+			} else
+			{
+				out.add(rel);
+			}
+		}
+	}
+
+	/** Returns true if an asset is known to exist in remote, mod, classpath, or default indices. */
+	public static boolean hasAsset(Identifier location)
+	{
+		if (REMOTE_ASSETS.containsKey(location))
+		{
+			return true;
+		}
+		String path = location.toPath();
+		ensureModIndex();
+		if (cachedModPathSet.contains(path))
+		{
+			return true;
+		}
+		if (GameAssetLoaderUtils.hasDefaultAsset(path))
+		{
+			return true;
+		}
+		ensureClasspathIndex();
+		if (classpathIndexAvailable)
+		{
+			return cachedClasspathAssetPaths.contains(path);
+		}
+		return loadAsset(location, false) != null;
+	}
+
 	public static FileHandle loadLocalAsset(Identifier location, boolean warnIfNull)
 	{
-		FileHandle modLocationFile = Gdx.files
-				.absolute(SaveLocation.getSaveFolderLocation() + "/mods/" + location.toPath());
-		if (modLocationFile.exists())
+		String locationPath = location.toPath();
+
+		ensureModIndex();
+		if (cachedModPathSet.contains(locationPath))
 		{
-			Logger.info("Loading " + AnsiColours.CYAN + "\"" + location.getName() + "\"" + AnsiColours.RESET
-					+ " from Mods Folder");
-			return modLocationFile;
+			FileHandle modLocationFile = Gdx.files.absolute(SaveLocation.getSaveFolderLocation() + "/mods/" + locationPath);
+			if (modLocationFile.exists())
+			{
+				return modLocationFile;
+			}
 		}
 
-		FileHandle classpathLocationFile = Gdx.files
-				.classpath("assets/%s/%s".formatted(location.getNamespace(), location.getName()));
-		if (classpathLocationFile.exists())
+		ensureClasspathIndex();
+		boolean cpHitInIndex = classpathIndexAvailable && cachedClasspathAssetPaths.contains(locationPath);
+		if (cpHitInIndex || !classpathIndexAvailable)
 		{
-			Logger.info("Loading " + AnsiColours.PURPLE + "\"" + location.getName() + "\"" + AnsiColours.RESET
-					+ " from Java Mod " + AnsiColours.GREEN + "\"" + location.getNamespace() + "\""
-					+ AnsiColours.WHITE);
-			return classpathLocationFile;
+			FileHandle classpathLocationFile = Gdx.files.classpath("assets/" + locationPath);
+			if (classpathLocationFile.exists())
+			{
+				return classpathLocationFile;
+			}
 		}
 
-		FileHandle vanillaLocationFile = Gdx.files.internal(location.toPath());
-		if (vanillaLocationFile.exists())
+		FileHandle vanillaLocationFile = Gdx.files.internal(locationPath);
+		if (GameAssetLoaderUtils.hasDefaultAsset(locationPath) || vanillaLocationFile.exists())
 		{
-			Logger.info("Loading " + AnsiColours.YELLOW + "\"" + location.getName() + "\"" + AnsiColours.RESET
-					+ " from the base game");
 			return vanillaLocationFile;
 		}
 
 		if (warnIfNull)
 		{
-			Logger.warn("Cannot find the resource " + location + " (Expected path: " + location.toPath() + ")");
+			Logger.warn("Cannot find the resource " + location + " (Expected path: " + locationPath + ")");
 		}
 		return null;
 	}
@@ -348,6 +544,50 @@ public class GameAssetLoader
 		}
 	}
 
+	/** Collects all asset Identifiers matching {@code prefix} and {@code extension} without opening files. */
+	private static Set<Identifier> collectMatchingAssetPaths(String prefix, String extension)
+	{
+		String filterNamespace = null;
+		String postPrefix = prefix;
+		int colon = prefix.indexOf(':');
+		if (colon > 0)
+		{
+			filterNamespace = prefix.substring(0, colon);
+			postPrefix = prefix.substring(colon + 1);
+		}
+
+		Set<Identifier> allPaths = new HashSet<>();
+		for (Identifier id : GameAssetLoaderUtils.getDefaultAssetIdentifiers())
+		{
+			if ((filterNamespace == null || id.getNamespace().equals(filterNamespace))
+					&& id.getName().startsWith(postPrefix) && id.getName().endsWith(extension))
+			{
+				allPaths.add(id);
+			}
+		}
+
+		ensureModIndex();
+		for (Identifier id : cachedModIdentifiers)
+		{
+			if ((filterNamespace == null || id.getNamespace().equals(filterNamespace))
+					&& id.getName().startsWith(postPrefix) && id.getName().endsWith(extension))
+			{
+				allPaths.add(id);
+			}
+		}
+		return allPaths;
+	}
+
+	/** Iterates over matching asset Identifiers without loading their FileHandles. */
+	public static void forEachAssetPath(String prefix, String extension, Consumer<Identifier> pathConsumer)
+	{
+		Set<Identifier> allPaths = collectMatchingAssetPaths(prefix, extension);
+		for (Identifier path : allPaths)
+		{
+			pathConsumer.accept(path);
+		}
+	}
+
 	public static void forEachAsset(String prefix, String extension, BiConsumer<String, FileHandle> assetConsumer)
 	{
 		forEachAsset(prefix, extension, assetConsumer, false);
@@ -356,61 +596,7 @@ public class GameAssetLoader
 	public static void forEachAsset(String prefix, String extension, BiConsumer<String, FileHandle> assetConsumer,
 			boolean includeDirectories)
 	{
-		Set<Identifier> allPaths = new HashSet<>();
-		Set<Identifier> moddedPaths = new HashSet<>();
-
-		for (var assetPath : GameAssetLoaderUtils.defaultAssetList)
-		{
-			String[] splitPath = assetPath.split("/");
-			if (assetPath.startsWith(splitPath[0] + "/" + prefix.replaceFirst(splitPath[0] + ":", ""))
-					&& assetPath.endsWith(extension))
-			{
-				allPaths.add(Identifier.of(splitPath[0], assetPath.replaceFirst(splitPath[0] + "/", "")));
-			}
-		}
-
-		String modAssetFolder = SaveLocation.getSaveFolderLocation() + "/mods/";
-		String modAssetRoot = Gdx.files.absolute(modAssetFolder).path().replace("\\", "/");
-		for (var modFolder : Gdx.files.absolute(modAssetRoot).list())
-		{
-			if (!modFolder.isDirectory() && !includeDirectories)
-			{
-				continue;
-			}
-
-			String postPrefix = prefix;
-
-			if (prefix.startsWith(modFolder.file().getName() + ":"))
-			{
-				postPrefix = prefix.substring(modFolder.file().getName().length() + 1);
-			}
-
-			String modPrefix = modFolder + "/" + postPrefix;
-			modPrefix = modPrefix.replace("\\", "/");
-			Array<FileHandle> assetList = new Array<>(Gdx.files.absolute(modPrefix).list());
-			while (!assetList.isEmpty())
-			{
-				var asset = assetList.pop();
-				var assetPath = asset.path().replace("\\", "/").replace(modAssetRoot, "");
-				if (assetPath.startsWith("/"))
-				{
-					assetPath = assetPath.substring(1);
-				}
-				String namespace = modFolder.name();
-				String name = assetPath.replaceFirst(Pattern.quote(namespace + "/"), "");
-				if (name.startsWith(postPrefix) && assetPath.endsWith(extension))
-				{
-					moddedPaths.add(Identifier.of(namespace, name));
-				}
-
-				if (asset.isDirectory())
-				{
-					assetList.addAll(asset.list());
-				}
-			}
-		}
-
-		allPaths.addAll(moddedPaths);
+		Set<Identifier> allPaths = collectMatchingAssetPaths(prefix, extension);
 		for (Identifier path : allPaths)
 		{
 			assetConsumer.accept(path.toString(), loadAsset(path));
