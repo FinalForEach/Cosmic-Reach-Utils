@@ -106,4 +106,15 @@ public final class SaveLocation
 		String rootFolderName = SaveLocation.getSaveFolderLocation();
 		return rootFolderName+"/worlds";
 	}
+
+	public static String getAllReplaysFolderLocation()
+	{
+		String rootFolderName = SaveLocation.getSaveFolderLocation();
+		return rootFolderName + "/replays";
+	}
+
+	public static String getReplaySaveFolderLocation(String replayFolderName)
+	{
+		return getAllReplaysFolderLocation() + "/" + replayFolderName;
+	}
 }
